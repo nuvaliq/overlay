@@ -27,6 +27,7 @@ The license is GNU AGPLv3, section "License".
 | `tools/sdk-minify.cjs` | minifies six SDK files with the pinned Terser without compress and mangle |
 | `Dockerfile`, `.dockerignore` | the image: the official base plus the overlaid static files |
 | `documentserver-flush-cache.sh` | the image's wrapper: content-based static files version (section "Static files version") |
+| `ds-cache-sweep.sh`, `supervisor/ds-cache-sweeper.conf` | the document cache sweeper and its supervisord program (section "Document cache sweeper") |
 | `LICENSE` | the GNU AGPLv3 text |
 
 The complete build order: sources (section "Sources") → static files (`build-static.sh`) → context
@@ -787,8 +788,9 @@ built anywhere carries the same `api.js.tpl` that passed verification against th
 An image built in release mode carries an eighteenth label — `overlay.release` with the value of
 `SOURCE_TAG` (section "Release build"). Without release mode the image has no such label.
 
-The build context is `overlay/context` and the `documentserver-flush-cache.sh` wrapper
-(`.dockerignore` excludes the rest), about 950 MB.
+The build context is `overlay/context`, the `documentserver-flush-cache.sh` wrapper, the
+`ds-cache-sweep.sh` script and the `supervisor` directory (`.dockerignore` excludes the rest),
+about 950 MB.
 
 ### Brotli compression
 
@@ -905,6 +907,78 @@ docker logs documentserver 2>&1 | grep -c 'Plugins initialization finished'   # 
 With `-e PLUGINS_ENABLED=true` the last command returns `1`: the line
 `[pluginsmanager] Plugins initialization finished` appears in the log, and with network access the
 directories of the downloaded plugins appear in `sdkjs-plugins`.
+
+### Document cache sweeper
+
+Document Server Community keeps its document records (task results, changes) only in the memory of
+the `docservice` process. Its built-in expiry takes the candidates for removal from those records, so
+after a restart the folders `App_Data/cache/files/data/<key>` written by the previous run are never
+removed, and a data volume that outlives the container only grows. The image therefore runs a
+sweeper: the script `/usr/local/bin/ds-cache-sweep.sh` under the supervisord program
+`ds-cache-sweeper` (`supervisor/ds-cache-sweeper.conf`, user `ds`). It starts together with the other
+programs and sleeps, so the container start time does not change.
+
+**Schedule.** The first pass is made when `docservice` has been running for the first delay: 30
+minutes by default, never less than 20 minutes (links to cache files signed by the previous run
+live 15 minutes). Then a pass is made every interval: 24 hours by default, never less than 6
+hours. A restart of `docservice` moves the first pass accordingly.
+
+**What is removed.** A top-level folder `data/<name>` in which nothing has changed after a cutoff
+fixed at the start of the pass: 30 minutes ago, and at least 2 minutes before both the `docservice`
+and the container start. The age is the modification time of the entries in the folder, checked once
+more right before removal; folders of the current run of `docservice` are left to its own expiry.
+The directory `cache/files/forgotten`, where Document Server puts the results it failed to save, is
+outside `data` and is never touched. Names with unusual characters, symbolic links and plain files
+inside `data` are skipped. The pass runs with the lowest CPU and disk priority.
+
+**When a pass is refused.** The log gets the line `sweep refused: <reason>` and nothing is removed:
+the sweeper is disabled; `docservice` is not running or is not exactly one process; it was restarted
+inside the running container (it started more than 300 seconds after the container) — the integrating application
+may still open old keys on this node; `docservice` has run less than 1200 seconds; the cache directory
+does not exist; the cache path contains a symbolic link or a mount point; another pass is running.
+
+**One instance per cache.** The cache directory must belong to exactly one Document Server instance.
+The cutoff is based on the start of this `docservice`: folders that a second instance writes into the
+same directory would look old to it while their documents are live. If the cache is shared between
+instances, turn the sweeper off with `VO_DS_CACHE_SWEEP=0`; `supervisorctl stop ds-cache-sweeper` in the
+container stops it immediately.
+
+**Settings** are read only from the file `/etc/onlyoffice/documentserver/ds-cache-sweep.env`, not from
+the container environment: supervisord does not reliably pass the environment to its programs, and
+an orchestrator may replace the image entrypoint. The file is optional, without it the defaults apply
+(the sweeper is on). Lines `KEY=VALUE`, blank lines and `#` comments; other keys are ignored:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `VO_DS_CACHE_SWEEP` | `1` | `0` turns the sweeper off: no passes at all |
+| `VO_DS_CACHE_SWEEP_FIRST_DELAY` | `1800` | seconds of `docservice` uptime before the first pass, at least `1200` |
+| `VO_DS_CACHE_SWEEP_INTERVAL` | `86400` | seconds between passes, at least `21600` |
+
+A number that is invalid or out of bounds is reported with a `sweep error: ...` line and the default is
+used. The switch fails closed: a `VO_DS_CACHE_SWEEP` value other than exactly `0` or `1`, or a settings
+file that exists but cannot be read, is reported with a `sweep error: ...` line and the sweeper is off.
+The file is read when the program starts, so after a change run `supervisorctl restart
+ds-cache-sweeper` in the container.
+
+**Log.** `/var/log/onlyoffice/documentserver/cache-sweeper.log` (1 MB, two rotated copies). Every
+line starts with a UTC time; a pass writes one summary line, and every pass, refusal and error line
+ends with the effective values and the uptimes it was based on:
+
+```
+2026-11-26T12:00:00Z sweep mode=run folders=5 orphans=3 skipped_recent=2 odd=0 deleted=3 freed_mib=412 cutoff=2026-11-26T11:22:10Z first_delay=1800 interval=86400 enabled=1 ds_etimes=2100 pid1_etimes=2150
+```
+
+A check on a running container:
+
+```bash
+docker exec documentserver supervisorctl status ds-cache-sweeper     # RUNNING
+docker exec documentserver tail /var/log/onlyoffice/documentserver/cache-sweeper.log
+docker exec -u ds documentserver /usr/local/bin/ds-cache-sweep.sh --once   # one pass now
+```
+
+A manual `--once` follows the same rules as the loop: it does nothing until `docservice` has run
+20 minutes and while the sweeper is switched off, and it prints its line to the terminal instead of
+the log.
 
 ### Release build
 

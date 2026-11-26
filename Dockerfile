@@ -107,6 +107,18 @@ RUN --mount=type=tmpfs,target=/var/lib/apt/lists \
 # copy: without the execute bit the shell silently skips the wrapper and calls the image script.
 COPY --chmod=0755 documentserver-flush-cache.sh /usr/local/bin/documentserver-flush-cache.sh
 
+# Sweeper of the document cache. Document Server CE keeps its document records only in the memory of
+# docservice, so after a restart the cache folders of the previous run are never removed and the
+# data volume only grows. ds-cache-sweep.sh removes such folders (the rules are in its header and in the
+# README) and runs as the supervisord program ds-cache-sweeper: the base image includes
+# /etc/supervisor/conf.d/*.conf, so the program starts with the others and sleeps until docservice has
+# been running for the first delay. Mode 0755 is set here for the same reason as above. Its settings
+# are NOT the container environment (supervisord does not pass it on reliably and an orchestrator may
+# replace the entrypoint): they are read from the optional file
+# /etc/onlyoffice/documentserver/ds-cache-sweep.env, and without it the defaults apply (enabled).
+COPY --chmod=0755 ds-cache-sweep.sh /usr/local/bin/ds-cache-sweep.sh
+COPY supervisor/ds-cache-sweeper.conf /etc/supervisor/conf.d/ds-cache-sweeper.conf
+
 # Plugin loading at startup is disabled. The base image's startup script, with
 # PLUGINS_ENABLED=true (its default), downloads in the background the latest plugin release from the list
 # sdkjs-plugins/plugin-list-default.json at onlyoffice.github.io, without pinning a version.
