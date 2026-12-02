@@ -38,8 +38,9 @@ fi
 # generators leave at startup under random names (for example, Image__* in the theme
 # directories from allthemesgen). Also excluded are compressed copies made from these same files (.gz is made by
 # startup, .br by the image build), api.js (the image script renders it from api.js.tpl with this
-# version), and the x2t js caches sdk-all.bin, sdk-all.cache (x2t -create-js-cache rewrites them and
-# gets different output each time; the browser does not request them).
+# version), the x2t snapshots sdk-all.bin (made by the image build, different in every build) and
+# the x2t js caches sdk-all.cache (x2t -create-js-cache rewrites them at startup and gets different
+# output each time); the browser requests neither.
 version=$(cd "$DS_ROOT" && find web-apps sdkjs sdkjs-plugins fonts dictionaries -type f -perm -o=r \
     ! -name '*.gz' ! -name '*.br' ! -name 'sdk-all.bin' ! -name 'sdk-all.cache' \
     ! -path 'web-apps/apps/api/documents/api.js' -print0 \

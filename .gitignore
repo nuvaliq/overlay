@@ -9,5 +9,7 @@ context.tmp/
 # next to the scripts: source clones, the reference api.js.tpl from the base image, and
 # reusable npm dependencies (CACHE_DIR defaults to .cache).
 .sources/
+# Temporary files of the snapshot check of a built image.
+.snapshot-check/
 .ref/
 .cache/

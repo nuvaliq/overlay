@@ -169,6 +169,27 @@ CONTEXT_DIR="${CONTEXT_DIR:-$OVERLAY_DIR/context}"
 read_stamp "$CONTEXT_DIR"
 require_keys "$CONTEXT_DIR/$STAMP_NAME" 'STAMP_' "${STAMP_KEYS[@]}"
 
+# The files the image build makes the x2t snapshots from (Dockerfile). The overlay does not delete
+# the files of the base, so a file missing from the context would silently stay the one of the base,
+# and the snapshot would be made from it while still passing the checks of the build.
+missing_engine_files=()
+for f in \
+    sdkjs/{word,cell,slide,visio}/sdk-all-min.js \
+    sdkjs/{word,cell,slide,visio}/sdk-all.js \
+    sdkjs/common/libfont/engine/fonts_native.js \
+    sdkjs/common/Native/native.js \
+    sdkjs/common/Native/jquery_native.js \
+    sdkjs/pdf/src/engine/drawingfile_native.js \
+    web-apps/vendor/xregexp/xregexp-all-min.js; do
+  [ -s "$CONTEXT_DIR/$f" ] || missing_engine_files+=("$f")
+done
+[ "${#missing_engine_files[@]}" -eq 0 ] || {
+  echo "ОШИБКА: в контексте $CONTEXT_DIR нет файлов, из которых сборка делает снимки x2t:" >&2
+  printf '  %s\n' "${missing_engine_files[@]}" >&2
+  echo "  без них снимок собрался бы из файлов базового образа" >&2
+  exit 1
+}
+
 # The release label must describe what is in the context: the context was built from the release tag,
 # and the "About" window in its static files carries the release URL and number.
 LABEL_ARGS=()

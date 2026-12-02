@@ -14,13 +14,71 @@ ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 
 # Overlay on top of the existing directories: the contents of the base image are NOT deleted.
-# This keeps in place the files that are not in the JS build, such as sdkjs/*/sdk-all.bin
-# (the x2t engine js cache), while sdkjs-plugins, fonts,
+# This keeps in place the files that are not in the JS build, while sdkjs-plugins, fonts,
 # core-fonts, dictionaries, server, npm, document-formats, document-templates stay untouched alongside.
+# The snapshots sdkjs/*/sdk-all.bin of the base are also kept here and replaced by the next step.
 # The owner and modes (directories 0555, files 0444) are set in the context
 # by prepare.sh and preserved by COPY.
 COPY --chown=ds:ds context/sdkjs/    /var/www/onlyoffice/documentserver/sdkjs/
 COPY --chown=ds:ds context/web-apps/ /var/www/onlyoffice/documentserver/web-apps/
+
+# Snapshots of the x2t engine from the overlaid SDK. sdkjs/<editor>/sdk-all.bin is not a cache but a
+# V8 heap snapshot of the whole editor SDK: when the file exists, the converter (x2t, docbuilder) loads the
+# editor from it and does not read sdk-all-min.js and sdk-all.js at all (DesktopEditor/doctrenderer/editors.cpp
+# in core v9.4.0.129). The snapshots of the base hold the SDK of the base, so without this step every
+# server-side conversion and every save that replays the change history runs the upstream SDK instead of
+# the overlaid one. The step rebuilds all five (word, cell, slide, visio, pdf; the pdf one is made of the word SDK)
+# with the converter's own mode x2t -create-js-snapshots, which upstream also runs when packaging
+# Document Server. It runs after both COPY steps: the snapshot also includes
+# web-apps/vendor/xregexp (DoctRenderer.config). AllFonts.js is not part of a snapshot: the converter runs
+# it after loading the snapshot, so the fonts generated at container start are picked up as before.
+#
+# The converter ignores errors of the SDK script while making a snapshot and always exits with 0, so a broken
+# SDK would silently give a broken snapshot. The step therefore checks the result and fails the build:
+#   - each of the five snapshots exists, is larger than 1 MB and differs from the snapshot of the base;
+#   - the converter loads the new snapshots: x2t turns the empty document, spreadsheet and presentation
+#     templates of the image into PDF (word, cell, slide).
+#   - nothing but the five snapshots is left in the image by the step.
+# The conversions need AllFonts.js and font_selection.bin; the base has none (they are generated at container
+# start), so the step makes them next to the converter and removes them together with the font log, and refuses
+# if they already exist, so as not to delete files of the base. Everything else the checks write goes to the
+# step's tmpfs.
+# The snapshot depends on the CPU architecture, so it is made on the architecture of the image, and it is not
+# reproducible byte for byte: its sha256 differs from build to build. The snapshots of the base remain in
+# the base layer; this layer adds about 41 MB.
+RUN --mount=type=tmpfs,target=/tmp \
+    set -eu; \
+    ds=/var/www/onlyoffice/documentserver; \
+    bin="$ds/server/FileConverter/bin"; \
+    templates="$ds/document-templates/new/en-US"; \
+    editors='word cell slide visio pdf'; \
+    for e in $editors; do test -f "$ds/sdkjs/$e/sdk-all.bin"; done; \
+    for e in $editors; do sha256sum "$ds/sdkjs/$e/sdk-all.bin"; done > /tmp/base.sha256; \
+    for f in AllFonts.js font_selection.bin fonts.log; do test ! -e "$bin/$f"; done; \
+    touch /tmp/step-start; \
+    for e in $editors; do chmod u+w "$ds/sdkjs/$e"; rm -f "$ds/sdkjs/$e/sdk-all.bin"; done; \
+    (cd "$bin" && LD_LIBRARY_PATH="$bin" ./x2t -create-js-snapshots); \
+    for e in $editors; do \
+        f="$ds/sdkjs/$e/sdk-all.bin"; \
+        test "$(stat -c %s "$f")" -gt 1048576; \
+        if grep -q "^$(sha256sum "$f" | cut -d' ' -f1) " /tmp/base.sha256; then \
+            echo "snapshot $f was not rebuilt" >&2; exit 1; \
+        fi; \
+    done; \
+    LD_LIBRARY_PATH="$bin" "$ds/server/tools/allfontsgen" --input="$ds/core-fonts" --use-system=true \
+        --allfonts="$bin/AllFonts.js" --selection="$bin/font_selection.bin" --allfonts-web=/tmp/AllFonts.js; \
+    for t in docx xlsx pptx; do \
+        (cd "$bin" && LD_LIBRARY_PATH="$bin" ./x2t "$templates/new.$t" "/tmp/smoke.$t.pdf"); \
+        test -s "/tmp/smoke.$t.pdf"; \
+    done; \
+    rm -f "$bin/AllFonts.js" "$bin/font_selection.bin" "$bin/fonts.log"; \
+    for e in $editors; do \
+        chown ds:ds "$ds/sdkjs/$e/sdk-all.bin"; \
+        chmod 0444 "$ds/sdkjs/$e/sdk-all.bin"; \
+        chmod 0555 "$ds/sdkjs/$e"; \
+    done; \
+    find / -xdev -newer /tmp/step-start \( -type f -o -type l \) ! -name sdk-all.bin -print > /tmp/stray; \
+    if [ -s /tmp/stray ]; then echo "the step left files in the image:" >&2; cat /tmp/stray >&2; exit 1; fi
 
 # Remove the pre-compressed copies under the overlaid trees: at container start
 # documentserver-static-gzip.sh recompresses the static files from scratch (gzip -kf9), but until
@@ -45,7 +103,7 @@ RUN find /var/www/onlyoffice/documentserver/sdkjs \
 # only .gz at startup. Therefore .br is made only for files that do not change after the build: the same
 # selection by which the image's documentserver-static-gzip.sh compresses files into .gz, but only in sdkjs, web-apps
 # and dictionaries and without the files written by startup: AllFonts.js, sdkjs/common/Images (font
-# and theme previews), sdkjs/slide/themes, the x2t js cache sdk-all.bin, and api.js (the image script renders it from
+# and theme previews), sdkjs/slide/themes, the x2t snapshots sdk-all.bin, and api.js (the image script renders it from
 # api.js.tpl on every call of the version wrapper below). sdkjs-plugins is not included:
 # with PLUGINS_ENABLED=true the plugin manager rewrites the directory; fonts is not either, since the fonts are
 # generated by startup. The base image has no .br; a base that has them stops the step:

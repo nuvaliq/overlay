@@ -734,9 +734,10 @@ repository does not get the revision of unrelated code. For a build from such a 
 The `Dockerfile` is structured as follows: `ARG BASE_IMAGE` → `FROM ${BASE_IMAGE}`, then two
 `COPY --chown=ds:ds` on top of `/var/www/onlyoffice/documentserver/{sdkjs,web-apps}`. This is an
 **overlay**: the base image directories are not deleted, so files absent from the JS build remain in
-place — above all `sdkjs/*/sdk-all.bin` (the js-cache of the x2t engine), and next to them
-`sdkjs-plugins`, `fonts`, `core-fonts`, `dictionaries`, `server`, `npm`, `document-formats`,
-`document-templates` remain untouched. The next layer deletes `*.gz` under the overlaid trees: at
+place: `sdkjs-plugins`, `fonts`, `core-fonts`, `dictionaries`, `server`, `npm`, `document-formats`,
+`document-templates` remain untouched. The snapshots of the x2t engine `sdkjs/*/sdk-all.bin` of the
+base are replaced by the next layer, which rebuilds them from the overlaid SDK (section "x2t engine
+snapshots"). The layer after it deletes `*.gz` under the overlaid trees: at
 startup `documentserver-static-gzip.sh` recompresses the static files, but until then nginx with
 `gzip_static on` would serve compressed copies of the old static files. The `9.4.0.1` base image has
 no such files — the command is a safeguard in case of a different base image. After it, the
@@ -792,6 +793,33 @@ The build context is `overlay/context`, the `documentserver-flush-cache.sh` wrap
 `ds-cache-sweep.sh` script and the `supervisor` directory (`.dockerignore` excludes the rest),
 about 950 MB.
 
+### x2t engine snapshots
+
+`sdkjs/<editor>/sdk-all.bin` (word, cell, slide, visio, pdf) is not a cache but a V8 heap snapshot
+of the whole editor SDK. When the file exists, the converter (`x2t`, `docbuilder`) loads the editor
+from it and does not read `sdk-all-min.js` and `sdk-all.js`
+(`DesktopEditor/doctrenderer/editors.cpp` in core `v9.4.0.129`). Server-side conversions and saves,
+which replay the change history of a document, therefore run the SDK of the snapshot. The snapshots
+of the base image hold the SDK of the base, so the image rebuilds all five from the overlaid SDK
+with the converter's own mode `x2t -create-js-snapshots` — the same one upstream runs when packaging
+Document Server. The PDF snapshot is made of the word SDK.
+
+The converter ignores errors of the SDK script while making a snapshot and always exits with 0, so
+the same layer checks the result and fails the build: each snapshot exists, is larger than 1 MB and
+differs from the snapshot of the base; the converter turns the empty `docx`, `xlsx` and `pptx`
+templates of the image into PDF with the new word, cell and slide snapshots; and the layer leaves
+nothing in the image but the five snapshots.
+The conversion needs `AllFonts.js`, which the base does not have (it is generated at startup): the layer generates it
+next to the converter and removes it. The overlay does not delete the files of the base, so a file
+the snapshots are made of that is missing from the context would silently stay the one of the base:
+`build.sh` refuses to build when one of them is missing. `AllFonts.js` is not part of a snapshot — the converter runs it after loading the
+snapshot — so the fonts generated at startup are used as before, and startup does not touch the
+snapshots.
+
+Costs: the layer adds about 41 MB (the snapshots of the base remain in the base layer) and a few
+seconds of build time. A snapshot depends on the CPU architecture and is made on the architecture of
+the image; it is not reproducible byte for byte, its sha256 differs from build to build.
+
 ### Brotli compression
 
 To a client whose `Accept-Encoding` includes `br`, the image serves the editor static files as
@@ -809,7 +837,7 @@ the image's `documentserver-static-gzip.sh` compresses to `.gz` at startup (`*.j
 without checking it against the file, while startup recreates only `.gz`. Therefore the files
 written at startup have no `.br` — `api.js` (rendered from `api.js.tpl`),
 `sdkjs/common/AllFonts.js`, `sdkjs/common/Images`, `sdkjs/slide/themes`, the x2t js-caches
-`sdk-all.bin` and `sdk-all.cache` — and neither do `fonts` and `sdkjs-plugins`. For them, as before,
+`sdk-all.cache` — and neither do the x2t snapshots `sdk-all.bin` (the browser does not request them), nor `fonts` and `sdkjs-plugins`. For them, as before,
 the `.gz` files created at startup are served.
 
 For the same reason, an individual static file must not be replaced on top of a finished image (by
@@ -856,8 +884,8 @@ The image installs the wrapper `/usr/local/bin/documentserver-flush-cache.sh` (i
 `/usr/bin` in `PATH`): the version is the md5 of the content of the served directories `web-apps`,
 `sdkjs`, `sdkjs-plugins`, `fonts`, `dictionaries` — only of world-readable files (those are the ones
 nginx can serve), excluding the compressed `.gz` and `.br` copies (their content is the same files),
-`api.js` and the x2t js-caches `sdk-all.bin`, `sdk-all.cache` (they are recreated at startup and
-differ every time). The `0600` temporary files that `allthemesgen` leaves under random names in the
+`api.js`, the x2t snapshots `sdk-all.bin` (made by the image build, they differ from build to build)
+and the x2t js-caches `sdk-all.cache` (they are recreated at startup and differ every time). The `0600` temporary files that `allthemesgen` leaves under random names in the
 theme directory at every start therefore do not affect the version. The same image, fonts and
 plugins yield the same version on all nodes and after a restart; changing the image, fonts or
 plugins changes the version. With `PLUGINS_ENABLED=true` the plugin manager runs in the background
@@ -1062,7 +1090,7 @@ the reference directory (by default `<root>/_ref/image`), `--json` is the path o
 
 For static files built from unmodified sources (`v9.4.0.129`) there are no content differences. Only
 the set of files differs, and this is expected: `sdkjs/*/sdk-all.bin` exists only in the image (the
-x2t js-cache, built outside the JS build), `*.js.map` exists only in the build (the official
+x2t engine snapshots, made by the image build from the built SDK), `*.js.map` exists only in the build (the official
 packaging deletes them — `prepare.sh` does this), some of the `apps/*/mobile/css/*.css` files in the
 image are leftover artifacts of earlier builds that nothing references, plus the `api.js` ↔
 `api.js.tpl` pair. Files created at container start (`AllFonts.js`, font and theme previews) are
@@ -1103,7 +1131,7 @@ docker exec documentserver grep -c '_dc=9.4.0-129' $D/web-apps/apps/api/document
 docker exec documentserver grep -c '{{HASH_POSTFIX}}' $D/web-apps/apps/api/documents/api.js   # 0
 docker exec documentserver ls -l $D/sdkjs/word/sdk-all-min.js.gz               # gz recreated
 docker exec documentserver ls -l $D/sdkjs/word/sdk-all-min.js.br               # br from the image build
-docker exec documentserver ls -l $D/sdkjs/word/sdk-all.bin                     # from the base image
+docker exec documentserver ls -l $D/sdkjs/word/sdk-all.bin                     # made by the image build
 curl -s http://localhost:8080/web-apps/apps/api/documents/api.js | grep -c AscEmbedGlobalScroller
 ```
 
