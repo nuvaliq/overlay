@@ -158,6 +158,29 @@ RUN --mount=type=tmpfs,target=/var/lib/apt/lists \
         'http { server { location / { brotli_static on; } } }' > /tmp/nginx-brotli.conf; \
     nginx -q -t -c /tmp/nginx-brotli.conf
 
+# Error responses for versioned static assets must not outlive the failure.
+# Replace add_header with headers-more (loaded via /etc/nginx/modules-enabled/)
+# so late status transitions such as 416 Range Not Satisfiable replace the
+# header with a single no-store instead of duplicating immutable.
+# Keep immutable caching only for 200, 206, and 304 responses, and validate the
+# actual nginx includes with a temporary cache tag normally supplied at startup.
+RUN --network=none --mount=type=tmpfs,target=/tmp --mount=type=tmpfs,target=/var/log/onlyoffice set -eu; \
+    conf=/etc/onlyoffice/documentserver/nginx/includes/ds-docservice.conf; \
+    expected='  add_header Cache-Control "public, max-age=31536000, immutable" always;'; \
+    no_store='  more_set_headers "Cache-Control: no-store";'; \
+    immutable='  more_set_headers -s "200 206 304" "Cache-Control: public, max-age=31536000, immutable";'; \
+    test "$(grep -Fxc "$expected" "$conf")" = 5; \
+    sed -i 's/^  add_header Cache-Control "public, max-age=31536000, immutable" always;$/  more_set_headers "Cache-Control: no-store";\n  more_set_headers -s "200 206 304" "Cache-Control: public, max-age=31536000, immutable";/' "$conf"; \
+    test "$(grep -Fxc "$expected" "$conf")" = 0; \
+    test "$(grep -Fxc "$no_store" "$conf")" = 5; \
+    test "$(grep -Fxc "$immutable" "$conf")" = 5; \
+    awk '{ print } /^[[:space:]]*http[[:space:]]*\{$/ { \
+        print "    map \"\" $cache_tag { default \"\"; }"; \
+        found++ \
+    } END { if (found != 1) exit 1 }' /etc/nginx/nginx.conf > /tmp/nginx-static-cache.conf; \
+    mkdir -p /var/log/onlyoffice/documentserver; \
+    nginx -q -t -c /tmp/nginx-static-cache.conf
+
 # Static version by content instead of start time: a wrapper over the image's
 # documentserver-flush-cache.sh (why and how is in the wrapper itself). /usr/local/bin
 # comes earlier in PATH than /usr/bin, so startup and font regeneration call the wrapper,
