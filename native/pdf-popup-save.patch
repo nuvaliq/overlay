@@ -1,0 +1,173 @@
+diff --git a/PdfFile/PdfEditor.cpp b/PdfFile/PdfEditor.cpp
+index 83392b0d..ee9048fc 100644
+--- a/PdfFile/PdfEditor.cpp
++++ b/PdfFile/PdfEditor.cpp
+@@ -3787,6 +3787,71 @@ bool CPdfEditor::EditAnnot(int _nPageIndex, int nID)
+ 	RELEASEOBJECT(pXref);
+ 	return false;
+ }
++bool CPdfEditor::ReadOriginalPopup(int nPageIndex, int nID, PdfWriter::TRect& oRect, bool& bOpen)
++{
++	if (nPageIndex < 0 || m_nMode != Mode::WriteAppend)
++		return false;
++
++	PDFDoc* pDocument = NULL;
++	int nStartRefID = 0;
++	int nSourcePage = m_pReader->GetPageIndex(nPageIndex, &pDocument, NULL, &nStartRefID);
++	if (nSourcePage <= 0 || !pDocument || nID <= nStartRefID)
++		return false;
++
++	Page* pPage = pDocument->getCatalog()->getPage(nSourcePage);
++	Object oAnnots;
++	if (!pPage || !pPage->getAnnots(&oAnnots)->isArray())
++	{
++		oAnnots.free();
++		return false;
++	}
++
++	bool bFound = false;
++	for (int nIndex = 0; nIndex < oAnnots.arrayGetLength(); ++nIndex)
++	{
++		Object oAnnotRef, oAnnot, oPopupRef;
++		oAnnots.arrayGetNF(nIndex, &oAnnotRef)->fetch(pDocument->getXRef(), &oAnnot);
++		bool bMatch = oAnnot.isDict() && oAnnot.dictLookupNF("Popup", &oPopupRef)->isRef() &&
++		              oPopupRef.getRefNum() == nID - nStartRefID;
++		if (bMatch)
++		{
++			Object oPopup, oType, oParentRef, oArray;
++			if (oPopupRef.fetch(pDocument->getXRef(), &oPopup)->isDict() &&
++			    oPopup.dictLookup("Subtype", &oType)->isName("Popup") &&
++			    (oPopup.dictLookupNF("Parent", &oParentRef)->isNull() ||
++			     (oParentRef.isRef() && oAnnotRef.isRef() &&
++			      oParentRef.getRefNum() == oAnnotRef.getRefNum() &&
++			      oParentRef.getRefGen() == oAnnotRef.getRefGen())) &&
++			    oPopup.dictLookup("Rect", &oArray)->isArray() && oArray.arrayGetLength() == 4)
++			{
++				double arrCoordinates[4];
++				bFound = true;
++				for (int nCoord = 0; nCoord < 4; ++nCoord)
++				{
++					Object oValue;
++					if (oArray.arrayGet(nCoord, &oValue)->isNum())
++						arrCoordinates[nCoord] = oValue.getNum();
++					else
++						bFound = false;
++					oValue.free();
++				}
++				if (bFound)
++				{
++					Object oOpen;
++					oRect = PdfWriter::TRect(arrCoordinates[0], arrCoordinates[3], arrCoordinates[2], arrCoordinates[1]);
++					bOpen = oPopup.dictLookup("Open", &oOpen)->isBool() && oOpen.getBool();
++					oOpen.free();
++				}
++			}
++			oPopup.free(); oType.free(); oParentRef.free(); oArray.free();
++		}
++		oAnnotRef.free(); oAnnot.free(); oPopupRef.free();
++		if (bMatch)
++			break;
++	}
++	oAnnots.free();
++	return bFound;
++}
+ bool CPdfEditor::DeleteAnnot(int nID, Object* oAnnots)
+ {
+ 	PdfWriter::CDocument* pDoc = m_pWriter->GetDocument();
+diff --git a/PdfFile/PdfEditor.h b/PdfFile/PdfEditor.h
+index f14f8f6c..e8d6305c 100644
+--- a/PdfFile/PdfEditor.h
++++ b/PdfFile/PdfEditor.h
+@@ -93,6 +93,7 @@ public:
+ 	bool AddPage(int nPageIndex);
+ 	bool MovePage(int nPageIndex, int nPos);
+ 	bool EditAnnot(int nPageIndex, int nID);
++	bool ReadOriginalPopup(int nPageIndex, int nID, PdfWriter::TRect& oRect, bool& bOpen);
+ 	bool DeleteAnnot(int nID, Object* oAnnots = NULL);
+ 	bool EditWidgets(IAdvancedCommand* pCommand);
+ 	int  GetPagesCount();
+diff --git a/PdfFile/PdfFile.cpp b/PdfFile/PdfFile.cpp
+index 073af673..79210fc7 100644
+--- a/PdfFile/PdfFile.cpp
++++ b/PdfFile/PdfFile.cpp
+@@ -1443,9 +1443,18 @@ HRESULT CPdfFile::AdvancedCommand(IAdvancedCommand* command)
+ 	case IAdvancedCommand::AdvancedCommandType::Annotaion:
+ 	{
+ 		CAnnotFieldInfo* pCommand = (CAnnotFieldInfo*)command;
++		PdfWriter::TRect oPopupRect;
++		bool bPopupOpen = false;
++		bool bPreservePopup = false;
+ 		if (m_pInternal->pEditor && m_pInternal->pEditor->IsEditPage())
+ 		{
+-			m_pInternal->pEditor->EditAnnot(pCommand->GetPage(), pCommand->GetID());
++			bool bExisting = m_pInternal->pEditor->EditAnnot(pCommand->GetPage(), pCommand->GetID());
++			if (!bExisting && pCommand->IsMarkup())
++			{
++				CAnnotFieldInfo::CMarkupAnnotPr* pPr = pCommand->GetMarkupAnnotPr();
++				if (pPr->GetFlag() & 1)
++					bPreservePopup = m_pInternal->pEditor->ReadOriginalPopup(pCommand->GetPage(), pPr->GetPopupID(), oPopupRect, bPopupOpen);
++			}
+ 			if (pCommand->IsStamp())
+ 			{
+ 				int nFlags = pCommand->GetMarkupAnnotPr()->GetFlag();
+@@ -1481,7 +1490,7 @@ HRESULT CPdfFile::AdvancedCommand(IAdvancedCommand* command)
+ 				pPr->SetFontName(wsFontName);
+ 			}
+ 		}
+-		return m_pInternal->pWriter->AddAnnotField(m_pInternal->pAppFonts, pCommand);
++		return m_pInternal->pWriter->AddAnnotField(m_pInternal->pAppFonts, pCommand, bPreservePopup ? &oPopupRect : NULL, bPopupOpen);
+ 	}
+ 	case IAdvancedCommand::AdvancedCommandType::DeleteAnnot:
+ 	{
+diff --git a/PdfFile/PdfWriter.cpp b/PdfFile/PdfWriter.cpp
+index c948b716..f77cb793 100644
+--- a/PdfFile/PdfWriter.cpp
++++ b/PdfFile/PdfWriter.cpp
+@@ -1877,7 +1877,7 @@ PdfWriter::CAction* CPdfWriter::GetAction(CAnnotFieldInfo::CActionFieldPr* pActi
+ 
+ 	return pA;
+ }
+-HRESULT CPdfWriter::AddAnnotField(NSFonts::IApplicationFonts* pAppFonts, CAnnotFieldInfo* pFieldInfo)
++HRESULT CPdfWriter::AddAnnotField(NSFonts::IApplicationFonts* pAppFonts, CAnnotFieldInfo* pFieldInfo, const PdfWriter::TRect* pOriginalPopupRect, bool bOriginalPopupOpen)
+ {
+ 	if (!m_pDocument || 0 == m_pDocument->GetPagesCount() || !pFieldInfo)
+ 		return S_OK;
+@@ -1972,7 +1972,9 @@ HRESULT CPdfWriter::AddAnnotField(NSFonts::IApplicationFonts* pAppFonts, CAnnotF
+ 		nFlags = pPr->GetFlag();
+ 
+ 		PdfWriter::CAnnotation* pPopupAnnot = NULL;
+-		if (nFlags & (1 << 0))
++		if (pOriginalPopupRect)
++			pPopupAnnot = dynamic_cast<PdfWriter::CPopupAnnotation*>(pMarkupAnnot->Get("Popup"));
++		else if (nFlags & (1 << 0))
+ 		{
+ 			int nPopupID = pPr->GetPopupID();
+ 			if (nPopupID)
+@@ -1989,7 +1991,13 @@ HRESULT CPdfWriter::AddAnnotField(NSFonts::IApplicationFonts* pAppFonts, CAnnotF
+ 		}
+ 		if (!pPopupAnnot && !oInfo.IsFreeText())
+ 		{
+-			pPopupAnnot = pMarkupAnnot->CreatePopup();
++			PdfWriter::CPopupAnnotation* pNewPopup = pMarkupAnnot->CreatePopup();
++			if (pOriginalPopupRect)
++			{
++				pNewPopup->SetRect(*pOriginalPopupRect);
++				pNewPopup->SetOpen(bOriginalPopupOpen);
++			}
++			pPopupAnnot = pNewPopup;
+ 			pPage->AddAnnotation(pPopupAnnot);
+ 			pPopupAnnot->SetPage(pPage);
+ 		}
+diff --git a/PdfFile/PdfWriter.h b/PdfFile/PdfWriter.h
+index 1e13fbaf..55b0077c 100644
+--- a/PdfFile/PdfWriter.h
++++ b/PdfFile/PdfWriter.h
+@@ -206,7 +206,7 @@ public:
+ 	HRESULT AddHyperlink(const double& dX, const double& dY, const double& dW, const double& dH, const std::wstring& wsUrl, const std::wstring& wsTooltip);
+ 	HRESULT AddLink(const double& dX, const double& dY, const double& dW, const double& dH, const double& dDestX, const double& dDestY, const int& nPage);
+ 	HRESULT AddFormField (NSFonts::IApplicationFonts* pAppFonts, CFormFieldInfo* pFieldInfo, const std::wstring& wsTempDirectory);
+-	HRESULT AddAnnotField(NSFonts::IApplicationFonts* pAppFonts, CAnnotFieldInfo* pFieldInfo);
++	HRESULT AddAnnotField(NSFonts::IApplicationFonts* pAppFonts, CAnnotFieldInfo* pFieldInfo, const PdfWriter::TRect* pOriginalPopupRect = NULL, bool bOriginalPopupOpen = false);
+ 	HRESULT AddMetaData(const std::wstring& sMetaName, BYTE* pMetaData, DWORD nMetaLength);
+ 	HRESULT AddRedact(const std::vector<double>& arrRedact);
+ 	HRESULT get_ClipMode(LONG* lMode);

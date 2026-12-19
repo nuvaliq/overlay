@@ -4,8 +4,8 @@ A build of the Document Server image in which the **JavaScript static files** (`
 with the `sdkjs-forms` add-on) are rebuilt from the fork's sources and overlaid on top of the
 official image `onlyoffice/documentserver:9.4.0.1`.
 
-**The binary part has not been modified.** Server, x2t (core), fonts and dictionaries are neither
-rebuilt nor modified: they are taken as is from the official ONLYOFFICE image of this version
+**The standard overlay takes its binary part from the base image.** Server, x2t (core), fonts
+and dictionaries come from the official ONLYOFFICE image of this version
 (`BASE_IMAGE` in `versions.env`, pinned by digest). Only the static files are rebuilt, and their
 build reproduces the official packaging — this is confirmed by verifying `api.js.tpl` against the
 reference (section "Post-processing and verification: prepare.sh"). The base image contains no
@@ -15,6 +15,67 @@ base's nginx: it serves brotli copies of the static files compressed at build ti
 (section "Brotli compression").
 
 The license is GNU AGPLv3, section "License".
+
+### Test base for PDF comment popups
+
+The opt-in native build rebuilds `libPdfFile.so` against the x2t libraries in the pinned
+base image. On incremental save, a replacement comment gets a new popup with the original
+rectangle and open state.
+
+Run from a clean overlay checkout with the tools in “Environment requirements” and a
+Docker builder that can use local images. Export two variables before running the commands.
+
+- `POPUP_FORK_URL` is the common Git URL prefix for web-apps, sdkjs and sdkjs-forms,
+  without a trailing slash. The script appends the repository name and `.git`.
+- `POPUP_SDK_REV` is the full sdkjs commit SHA containing the nested-reply fix.
+  The pinned release SDK predates this fix.
+
+The test uses the release versions of web-apps and sdkjs-forms. All three repositories
+get the same local tag because both build steps check it. Use fresh clones as the static
+build discards local changes.
+
+```bash
+(
+  set -e
+  fork=${POPUP_FORK_URL:?Set POPUP_FORK_URL to the repository URL prefix}
+  sdk_rev=${POPUP_SDK_REV:?Set POPUP_SDK_REV to the full sdkjs commit SHA}
+  source ./lib.sh
+  read_versions "$PWD"
+  unset WEBAPPS_DIR SDKJS_DIR SDKJS_FORMS_DIR BUILD_TOOLS_DIR SOURCES_DIR CONTEXT_DIR
+  FORK_DIR=$(mktemp -d "$PWD/../popup-build.XXXXXXXX")
+  export FORK_DIR
+  echo "Test sources: $FORK_DIR"
+  test_tag=pdf-popup-test
+  for repo in web-apps sdkjs-forms; do
+    git clone --depth 1 --branch "$SOURCE_TAG" "$fork/$repo.git" "$FORK_DIR/$repo"
+  done
+  git init "$FORK_DIR/sdkjs"
+  git -C "$FORK_DIR/sdkjs" fetch --depth 1 "$fork/sdkjs.git" "$sdk_rev"
+  git -C "$FORK_DIR/sdkjs" checkout --detach "$sdk_rev"
+  for repo in web-apps sdkjs sdkjs-forms; do
+    git -C "$FORK_DIR/$repo" tag "$test_tag" HEAD
+  done
+  git init "$FORK_DIR/_ref/build_tools"
+  git -C "$FORK_DIR/_ref/build_tools" fetch --depth 1 "$BUILD_TOOLS_URL" "$BUILD_TOOLS_REV"
+  git -C "$FORK_DIR/_ref/build_tools" checkout --detach "$BUILD_TOOLS_REV"
+
+  pins=(--override "SOURCE_TAG=$test_tag" --override SOURCE_URL=)
+  bash build-static.sh "${pins[@]}"
+  patched_base=localhost/onlyoffice-documentserver:$test_tag
+  docker build --platform linux/amd64 \
+    --build-arg "BASE_IMAGE=$BASE_IMAGE" \
+    --build-arg "PRODUCT_VERSION=$PRODUCT_VERSION" \
+    --build-arg "BUILD_NUMBER=$BUILD_NUMBER" \
+    -t "$patched_base" native
+  DOCKER_DEFAULT_PLATFORM=linux/amd64 bash build.sh "$test_tag" "${pins[@]}" --override "BASE_IMAGE=$patched_base"
+)
+```
+
+The local image is `localhost/documentserver-overlay:pdf-popup-test`. Remove the printed test
+sources directory after testing. Do not push the local tags or use `--release`.
+
+The Dockerfile verifies the base package version before applying the patch to its matching
+core revision. The release pipeline continues to select the base recorded in `versions.env`.
 
 | File | What it is |
 |---|---|
