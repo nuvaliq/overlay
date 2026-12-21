@@ -95,6 +95,29 @@ RUN find /var/www/onlyoffice/documentserver/sdkjs \
          /var/www/onlyoffice/documentserver/web-apps \
          -name '*.gz' -type f -delete
 
+# Remove the upstream analytics script of the base image. The fork no longer has
+# web-apps/apps/common/Analytics.js: its editors take the no-op analytics stub from Gateway.js and
+# do not request the file, because ad blockers drop that path (the EasyPrivacy rule
+# /common/analytics.js) and an editor waiting for it never starts. The overlay does not delete base
+# files, so without this step the base file with the Google Analytics loader would stay in the image
+# and be served. The step runs before the compression layer, so no .br copy of it is made; it
+# also deletes compressed copies in case a different base ships them.
+# It refuses while any shipped page or script still references the module: deleting a file the
+# editors still load would leave them on the loading screen instead of failing the build.
+# Deletion goes on only when grep exits with 1 (searched everything, no match): a read error
+# must not pass for the absence of references.
+RUN --network=none set -eu; \
+    apps=/var/www/onlyoffice/documentserver/web-apps/apps; \
+    found=0; grep -rl --include='*.js' --include='*.html' 'common/Analytics' "$apps" || found=$?; \
+    if [ "$found" -eq 0 ]; then \
+        echo "the static files above still load common/Analytics.js" >&2; exit 1; \
+    elif [ "$found" -ne 1 ]; then \
+        echo "searching the static files for common/Analytics failed" >&2; exit 1; \
+    fi; \
+    for f in Analytics.js Analytics.js.gz Analytics.js.br; do \
+        rm -f "$apps/common/$f"; test ! -e "$apps/common/$f"; \
+    done
+
 # Pre-compressed brotli copies of the static files. For a client with br in Accept-Encoding, nginx
 # serves <file>.br, and the rest get .gz as before: brotli -q 11 on these static files is noticeably smaller than
 # gzip -9 (sdk-all-min.js is smaller by a quarter), and a cold open of the editor transfers less.

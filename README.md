@@ -801,7 +801,13 @@ base are replaced by the next layer, which rebuilds them from the overlaid SDK (
 snapshots"). The layer after it deletes `*.gz` under the overlaid trees: at
 startup `documentserver-static-gzip.sh` recompresses the static files, but until then nginx with
 `gzip_static on` would serve compressed copies of the old static files. The `9.4.0.1` base image has
-no such files — the command is a safeguard in case of a different base image. After it, the
+no such files — the command is a safeguard in case of a different base image. The next layer
+deletes `web-apps/apps/common/Analytics.js` of the base image, the upstream Google Analytics
+loader. The fork does not have this file: its editors take the no-op analytics stub from
+`Gateway.js` and do not request the file, because ad blockers drop that path (the EasyPrivacy
+rule `/common/analytics.js`) and an editor waiting for it never starts. The layer fails the build
+while any page or script of the static files still references `common/Analytics`: deleting a file
+the editors still load would leave them on the loading screen. After it, the
 compression layer installs the nginx module `brotli_static`, creates brotli copies of the static
 files and enables serving them (section "Brotli compression"). After that nothing changes the static
 files: the static files version wrapper is installed into `/usr/local/bin`, and the rest is `ENV`,
