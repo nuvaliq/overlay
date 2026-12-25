@@ -30,7 +30,7 @@ if [ -z "$FLUSH_CACHE_AFTER_PLUGINS" ] && pgrep -f documentserver-pluginsmanager
   (
     while pgrep -f documentserver-pluginsmanager > /dev/null; do sleep 5; done
     FLUSH_CACHE_AFTER_PLUGINS=1 exec "$0"
-  ) > /dev/null 2>&1 &
+  ) 9>&- > /dev/null 2>&1 &
 fi
 
 # Only files that nginx can serve are taken: those readable by everyone (the nginx worker is not
@@ -39,8 +39,8 @@ fi
 # directories from allthemesgen). Also excluded are compressed copies made from these same files (.gz is made by
 # startup, .br by the image build), api.js (the image script renders it from api.js.tpl with this
 # version), the x2t snapshots sdk-all.bin (made by the image build, different in every build) and
-# the x2t js caches sdk-all.cache (x2t -create-js-cache rewrites them at startup and gets different
-# output each time); the browser requests neither.
+# the x2t js caches sdk-all.cache (x2t -create-js-cache writes them during image resource preparation
+# or upstream regeneration and gets different output each time); the browser requests neither.
 version=$(cd "$DS_ROOT" && find web-apps sdkjs sdkjs-plugins fonts dictionaries -type f -perm -o=r \
     ! -name '*.gz' ! -name '*.br' ! -name 'sdk-all.bin' ! -name 'sdk-all.cache' \
     ! -path 'web-apps/apps/api/documents/api.js' -print0 \

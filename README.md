@@ -89,6 +89,7 @@ core revision. The release pipeline continues to select the base recorded in `ve
 | `Dockerfile`, `.dockerignore` | the image: the official base plus the overlaid static files |
 | `documentserver-flush-cache.sh` | the image's wrapper: content-based static files version (section "Static files version") |
 | `ds-cache-sweep.sh`, `supervisor/ds-cache-sweeper.conf` | the document cache sweeper and its supervisord program (section "Document cache sweeper") |
+| `startup/` | builds the startup resources, selects the startup path and publishes resource readiness (section "Startup resources") |
 | `LICENSE` | the GNU AGPLv3 text |
 
 The complete build order: sources (section "Sources") → static files (`build-static.sh`) → context
@@ -672,9 +673,13 @@ cannot be considered compatible without a separate check.
 After minification, individual lines reach about 680 KB: line numbers in a stack trace barely help
 to locate an error; the analysis must also take the position within the line into account.
 
-The public overlay snapshot contains 13 files: the previous 12 and `tools/sdk-minify.cjs`. This is
-intentional: the script is needed to build the shipped static files and is part of the Corresponding
-Source. A snapshot without it does not contain the complete recipe for this build.
+The public overlay snapshot produced by `git archive` contains 21 files: the previous 15 and
+`startup/build-resources.sh`, `startup/ds-startup-resources.conf`, `startup/generate-allfonts.sh`,
+`startup/patch-upstream.py`, `startup/resources.py` and `startup/startup-resources.sh`.
+The internal CI configuration and tests are excluded through `export-ignore` in `.gitattributes`.
+The snapshot includes `tools/sdk-minify.cjs`: the script is needed to build the shipped static files
+and is part of the Corresponding Source. A snapshot without it does not contain the complete recipe
+for this build.
 
 ## Post-processing and verification: prepare.sh
 
@@ -798,20 +803,23 @@ The `Dockerfile` is structured as follows: `ARG BASE_IMAGE` → `FROM ${BASE_IMA
 place: `sdkjs-plugins`, `fonts`, `core-fonts`, `dictionaries`, `server`, `npm`, `document-formats`,
 `document-templates` remain untouched. The snapshots of the x2t engine `sdkjs/*/sdk-all.bin` of the
 base are replaced by the next layer, which rebuilds them from the overlaid SDK (section "x2t engine
-snapshots"). The layer after it deletes `*.gz` under the overlaid trees: at
-startup `documentserver-static-gzip.sh` recompresses the static files, but until then nginx with
-`gzip_static on` would serve compressed copies of the old static files. The `9.4.0.1` base image has
-no such files — the command is a safeguard in case of a different base image. The next layer
-deletes `web-apps/apps/common/Analytics.js` of the base image, the upstream Google Analytics
-loader. The fork does not have this file: its editors take the no-op analytics stub from
-`Gateway.js` and do not request the file, because ad blockers drop that path (the EasyPrivacy
-rule `/common/analytics.js`) and an editor waiting for it never starts. The layer fails the build
-while any page or script of the static files still references `common/Analytics`: deleting a file
-the editors still load would leave them on the loading screen. After it, the
-compression layer installs the nginx module `brotli_static`, creates brotli copies of the static
-files and enables serving them (section "Brotli compression"). After that nothing changes the static
-files: the static files version wrapper is installed into `/usr/local/bin`, and the rest is `ENV`,
-`ARG` and `LABEL`, so editing them does not rebuild the compression layer.
+snapshots"). The next layer deletes `*.gz` under the overlaid trees so that compressed copies of old
+static files cannot survive the overlay. The `9.4.0.1` base image has no such files — the command is a
+safeguard in case of a different base image. The next layer deletes
+`web-apps/apps/common/Analytics.js` of the base image, the upstream Google Analytics loader. The
+fork does not have this file: its editors take the no-op analytics stub from `Gateway.js` and do not
+request the file, because ad blockers drop that path (the EasyPrivacy rule `/common/analytics.js`)
+and an editor waiting for it never starts. The layer fails the build while any page or script of the
+static files still references `common/Analytics`: deleting a file the editors still load would leave
+them on the loading screen. After it, the compression layer installs the nginx module
+`brotli_static`, creates brotli copies of the immutable static files and enables serving them
+(section "Brotli compression"). The version wrapper and startup scripts are then installed. A final
+`RUN --network=none`, with `/tmp` on tmpfs, generates the startup resources, creates their
+compressed copies and records the image set (section "Startup resources"). It checks the generated
+groups, ownership, modes and decompression against the originals; a changed or removed pre-existing
+file fails the build. The temporary `Data/custom-fonts` directory is removed if the build created
+it. Metadata follows these steps, so changing only `ENV`, `ARG` or `LABEL` does not rebuild the
+resource layers.
 
 `ARG` and `LABEL` come **after** both `COPY` instructions: otherwise a change of the tag or revision
 would invalidate the cache of the two overlay layers totaling 953 MB. The order is checked like this
@@ -857,8 +865,8 @@ An image built in release mode carries an eighteenth label — `overlay.release`
 `SOURCE_TAG` (section "Release build"). Without release mode the image has no such label.
 
 The build context is `overlay/context`, the `documentserver-flush-cache.sh` wrapper, the
-`ds-cache-sweep.sh` script and the `supervisor` directory (`.dockerignore` excludes the rest),
-about 950 MB.
+`ds-cache-sweep.sh` script, the `supervisor` directory and the six startup scripts/configuration
+files explicitly allowed by `.dockerignore`, about 950 MB.
 
 ### x2t engine snapshots
 
@@ -891,21 +899,26 @@ the image; it is not reproducible byte for byte, its sha256 differs from build t
 
 To a client whose `Accept-Encoding` includes `br`, the image serves the editor static files as
 brotli copies compressed at build time (`Content-Encoding: br`); other clients get `.gz` as before.
-On these static files brotli `-q 11` output is smaller than gzip `-9`, which the container uses at
-startup: by 27% for `sdk-all-min.js` and by 30% for `sdk-all.js`, and a cold editor load (the
+On these static files brotli `-q 11` output is smaller than gzip `-9`, which the image also provides:
+by 27% for `sdk-all-min.js` and by 30% for `sdk-all.js`, and a cold editor load (the
 first one after rolling out an image with new static files, or in a new browser profile)
 transfers 2–2.5 MB less. Loads from the browser cache are unchanged.
 
-The copies are made by a `Dockerfile` layer right after `*.gz` is deleted: `<file>.br` next to the
-file, with the same owner, permissions and modification time. The same selection is compressed that
-the image's `documentserver-static-gzip.sh` compresses to `.gz` at startup (`*.js`, `*.json`,
-`*.htm`, `*.html`, `*.css`, `*.bin`, `*.wasm`, `*.dic`, `*.aff`, `*.svg`), but only in `sdkjs`,
-`web-apps` and `dictionaries`, and only what does not change after the build: nginx serves the `.br`
-without checking it against the file, while startup recreates only `.gz`. Therefore the files
-written at startup have no `.br` — `api.js` (rendered from `api.js.tpl`),
-`sdkjs/common/AllFonts.js`, `sdkjs/common/Images`, `sdkjs/slide/themes`, the x2t js-caches
-`sdk-all.cache` — and neither do the x2t snapshots `sdk-all.bin` (the browser does not request them), nor `fonts` and `sdkjs-plugins`. For them, as before,
-the `.gz` files created at startup are served.
+The immutable copies are made by a `Dockerfile` layer after `*.gz` and the upstream analytics loader
+are deleted: `<file>.br` next to the file, with the same owner, permissions and modification time.
+The same selection is compressed that the image's `documentserver-static-gzip.sh` compresses to
+`.gz` at startup (`*.js`, `*.json`, `*.htm`, `*.html`, `*.css`, `*.bin`, `*.wasm`, `*.dic`, `*.aff`,
+`*.svg`), but only in `sdkjs`, `web-apps` and `dictionaries`, and only what does not change after
+the build: nginx serves the `.br` without checking it against the file, while upstream regeneration
+recreates only `.gz`. This first layer excludes `api.js`, `sdkjs/common/AllFonts.js`,
+`sdkjs/common/Images`, `sdkjs/slide/themes`, the x2t snapshots `sdk-all.bin`, `fonts` and
+`sdkjs-plugins`. The later resource step generates the font and theme files and the five x2t
+js-cache `sdk-all.cache` files, then supplies `.gz` and `.br` for eligible generated files,
+including the generated fonts. It also supplies `.gz` for the immutable static files. `sdk-all.bin`
+gets only `.gz`; `api.js` is rendered and gzipped at startup and has no `.br`. `sdkjs-plugins` has
+neither `.gz` nor `.br` in the built image. On the upstream path, removal of the image set also
+removes its generated compressed copies before regeneration; immutable `.br` copies from the earlier
+layer remain valid.
 
 For the same reason, an individual static file must not be replaced on top of a finished image (by
 mounting, `docker cp`) without its `.br`: nginx would serve clients with `br` the old content from
@@ -916,17 +929,19 @@ under the new version. Static files are changed with a new image; a replaced fil
 The module is the Ubuntu package `libnginx-mod-http-brotli-static` (ngx_brotli, BSD-2-Clause) from
 the base image's release. It depends on the ABI of the installed nginx, so apt installs only a
 compatible build, and the step checks that this nginx loads the module. The `brotli` utility is
-needed only for compression and does not get into the image; the step neither upgrades nor removes
-other base packages — it compares their list before and after. The `brotli_static on` directive is
+needed only for compression and is removed after the startup resources are built; package-list
+checks ensure that no other base packages are upgraded or removed. The `brotli_static on` directive is
 placed on a separate line after `gzip_static` in three static locations of `ds-docservice.conf`: the
 service worker, `*.json` from `web-apps` and the general static location. It is absent from the
-`api.js` location. The `Cache-Control` of the responses is unchanged, and `br` responses also have
-`Vary: Accept-Encoding`.
+`api.js` location. The cache policy is provided by the image's nginx configuration, and `br`
+responses also have `Vary: Accept-Encoding`.
 
-The step accesses the Ubuntu package archive (section "Environment requirements") and stops if any
-of its apt sources is unavailable. It compresses about 625 MB of static files at level 11 — several
-minutes on a multi-core machine — and adds about 100 MB to the image. The `.br` files are not part
-of the static files version (section "Static files version").
+The initial compression step accesses the Ubuntu package archive (section "Environment requirements")
+and stops if any of its apt sources is unavailable. It compresses about 625 MB of immutable static
+files at level 11 — several minutes on a multi-core machine — and adds about 100 MB to the image.
+The later resource step runs without network access and adds generated resources and compressed
+copies; those sizes are additional to the immutable Brotli layer. The `.br` files are not part of
+the static files version (section "Static files version").
 
 A check on a container started as in section "Running the built image":
 
@@ -952,14 +967,19 @@ The image installs the wrapper `/usr/local/bin/documentserver-flush-cache.sh` (i
 `sdkjs`, `sdkjs-plugins`, `fonts`, `dictionaries` — only of world-readable files (those are the ones
 nginx can serve), excluding the compressed `.gz` and `.br` copies (their content is the same files),
 `api.js`, the x2t snapshots `sdk-all.bin` (made by the image build, they differ from build to build)
-and the x2t js-caches `sdk-all.cache` (they are recreated at startup and differ every time). The `0600` temporary files that `allthemesgen` leaves under random names in the
-theme directory at every start therefore do not affect the version. The same image, fonts and
+and the x2t js-caches `sdk-all.cache` (made during resource preparation at build time or regenerated
+on the upstream path, they can differ between runs). The `0600` temporary files that `allthemesgen`
+leaves under random names in the theme directory therefore do not affect the version. The same image, fonts and
 plugins yield the same version on all nodes and after a restart; changing the image, fonts or
 plugins changes the version. With `PLUGINS_ENABLED=true` the plugin manager runs in the background
 at startup; if it has not finished yet, the wrapper recomputes the version once it completes and
 reloads nginx — otherwise updated plugins would be served under a version computed before the
 update. In the image the manager does not run by default (section "Plugins"), and the version is
-computed once per call. The computation takes a few seconds per call (two or three per start). An
+computed once per call. With `PLUGINS_ENABLED=false` and an intact image set on the fast path,
+the first version exposed by nginx is already final: no font regeneration causes a later change.
+The upstream path can expose an initial version and change it after font generation; enabling
+plugins can cause another change when the manager completes. The computation takes a few seconds
+per call; the fast path calls the wrapper once with `-r false`, before nginx starts. An
 explicit `-h <version>` is passed by the wrapper to the image's script unchanged; if the
 content-based version could not be computed, the time-based version remains.
 
@@ -969,6 +989,152 @@ A check on a running container — the version is the same before and after `doc
 docker exec documentserver cat /etc/nginx/includes/ds-cache.conf   # set $cache_tag "<version>";
 ```
 
+### Startup resources
+
+The image carries the resources that the base image normally generates after nginx starts.
+`startup/build-resources.sh` runs the upstream font generator during the final image build without
+starting services, restarting docservice/converter or flushing the static version. It creates:
+
+- the served fonts under `fonts/`, both `AllFonts.js` lists, `font_selection.bin` and `fonts.log`;
+- font previews under `sdkjs/common/Images/` and themes under `sdkjs/slide/themes/`;
+- the five x2t `sdkjs/{word,cell,slide,pdf,visio}/sdk-all.cache` files; existing `sdk-all.bin`
+  snapshots rebuilt from the overlaid SDK stay unchanged;
+- gzip and Brotli copies selected as described in section "Brotli compression".
+
+Paths above are relative to `/var/www/onlyoffice/documentserver`. Generated files are owned by
+`ds:ds`; the generators' modes are preserved, including `0600` for temporary theme images.
+The build records the set under `/usr/local/lib/onlyoffice/startup/image-set/`:
+
+| File | Purpose |
+|---|---|
+| `manifest.tsv` | new resource files and compressed copies to remove before upstream regeneration |
+| `fingerprint.list` | sorted font input inventory: paths, sizes and SHA-256 hashes; links record their target and, for a regular-file target, its hash |
+| `fingerprint` | SHA-256 of that inventory |
+| `intact` | regular-file marker that the image set has not been removed in this container |
+
+The fingerprint covers `/usr/share/fonts`, `/usr/share/X11/fonts`, `/usr/X11R6/lib/X11/fonts`,
+`/var/www/onlyoffice/documentserver/core-fonts` and `/var/www/onlyoffice/Data/custom-fonts`.
+Missing and empty roots, including roots with only empty subdirectories, are equivalent.
+Directory links are not traversed. Adding or changing fonts in `Data/custom-fonts` or
+`/usr/share/fonts/truetype/custom` changes the fingerprint and normally selects upstream generation.
+An unreadable input or an invalid stored fingerprint counts as a mismatch.
+
+At startup, `startup/resources.py` selects a path. `STARTUP_RESOURCES=image` is the default;
+`STARTUP_RESOURCES=upstream` requests the upstream order. An unset or empty `GENERATE_FONTS`
+means `true`; only the exact non-empty value `true` enables generation. Values such as `false`,
+`TRUE` and `1` disable it. The table is evaluated from top to bottom; the first three modes take
+precedence even when generation is disabled. In the remaining rows, "disabled" means any of those
+values that disable generation, and "other" means a non-empty value other than `image` or `upstream`.
+
+| Condition / `STARTUP_RESOURCES` | `intact` | Fingerprint | Generation | Path | Reason |
+|---|---|---|---|---|---|
+| both `LETS_ENCRYPT_DOMAIN` and `LETS_ENCRYPT_MAIL` non-empty | any | any | any | `upstream` | `LETS_ENCRYPT set` |
+| `ONLYOFFICE_DATA_CONTAINER=true` | any | any | any | `upstream` | `ONLYOFFICE_DATA_CONTAINER=true` |
+| `PLUGINS_ENABLED=true` / unset / empty | any | any | any | `upstream` | `PLUGINS_ENABLED=true` |
+| any | absent | any | disabled | `error` | `GENERATE_FONTS=false, image set missing` |
+| `upstream` | any | any | enabled | `upstream` | `STARTUP_RESOURCES=upstream` |
+| `upstream` | present | any | disabled | `fast` | `STARTUP_RESOURCES=upstream ignored: GENERATE_FONTS=false, image set kept` |
+| other | any | any | enabled | `upstream` | `STARTUP_RESOURCES=<value> unknown` |
+| other | present | any | disabled | `fast` | `STARTUP_RESOURCES=<value> unknown, GENERATE_FONTS=false, image set kept` |
+| `image` / unset / empty | absent | any | enabled | `upstream` | `image set removed` |
+| `image` / unset / empty | present | match | any | `fast` | `fingerprint match, image set intact` |
+| `image` / unset / empty | present | mismatch | enabled | `upstream` | `custom fonts changed` |
+| `image` / unset / empty | present | mismatch | disabled | `fast` | `GENERATE_FONTS=false, custom fonts ignored` |
+
+`<value>` in a reason is stripped to `[A-Za-z0-9_.-]` and truncated to 32 characters. The selector
+logs `startup resources: <path>: <reason>`, for example:
+
+```text
+startup resources: fast: fingerprint match, image set intact
+startup resources: upstream: custom fonts changed
+startup resources: error: GENERATE_FONTS=false, image set missing
+```
+
+If selection fails or returns an invalid result, the shell chooses `upstream: selection failed`
+and logs it with the same prefix. If generation is disabled, it chooses `error: selection failed`
+instead and exits before removing any resources.
+
+On `fast`, the version wrapper renders `api.js`, required generated outputs are checked, and only
+`api.js.gz` is recreated. Resources become final before nginx starts; the font generator and the
+full static-gzip script are skipped, with no generator-driven restart of docservice or converter.
+With `PLUGINS_ENABLED=false` and the intact set, the first exposed static version is final unless
+the files are subsequently changed or manually regenerated.
+
+On `upstream`, startup takes an exclusive preparation lock and publishes `pending` before
+removing the marker, the manifest's files and the contents of `fonts/`. If font generation is
+disabled, it preserves the marker and the entire set, then compresses and checks the existing outputs. Startup keeps the upstream order: initial version flush, nginx, optional
+Let's Encrypt,
+optional font generation, then static-gzip. HTTP can therefore be available while resources are
+still pending. Required outputs and command exit statuses are checked before publishing `final`.
+The only compression exception is `sdkjs-plugins`: a failed gzip there, for example on a
+read-only plugins directory, is reported as a warning and does not block `final`, as upstream
+never stopped on it; startup does not regenerate those files. Any other compression failure
+leaves the signal pending.
+Listing failures in `sdkjs-plugins` are also warnings and do not block `final`.
+The three priority modes above still select `upstream` when generation is disabled. An intact
+existing set can reach `final`; missing outputs fail the check. A failed Let's Encrypt step does
+not stop startup or affect resource readiness, matching the base image. On `error`, startup publishes
+`pending` and exits with a non-zero status without
+starting nginx or publishing `final`.
+
+#### Resource readiness
+
+`GET /startup-resources.json` serves `/run/overlay-startup/resources.json` as `application/json`,
+with `Cache-Control: no-store`. The file is replaced atomically and contains three string fields:
+
+```json
+{"state": "final", "path": "fast", "reason": "fingerprint match, image set intact"}
+```
+
+`state` is `pending` during preparation and `final` after successful resource preparation. `path`
+is `fast`, `upstream` or `error`; `reason` is the selection reason above, or `manual font generation`
+for a manual run. A failed preparation does not publish `final`; a failed nginx start on the fast
+path resets the state to `pending`. An HTTP 200 alone is insufficient: a resource readiness check
+must require `state=final` and `path` equal to `fast` or `upstream`, in addition to the service's
+`/healthcheck`. This signal is available for a future Nomad readiness check; it does not confirm
+background plugin downloads have finished. Images without this feature return 404 for this URL;
+if this image's signal file is absent, it returns 503 with `Cache-Control: no-store`. The platform
+waits on 503; only a direct 404 is treated as a legacy image without this signal.
+
+The platform promotes a Document Server to ready only after this signal reports `state=final`
+with `path` equal to `fast` or `upstream`, alongside a successful `/healthcheck`. Deploy the
+platform with this readiness check before deploying an image that publishes the signal:
+on the upstream path nginx can answer requests while generated resources are still pending.
+
+#### Manual font regeneration
+
+Regenerate fonts manually only on a Document Server removed from placement through the
+platform's planned drain procedure. Prefer replacing the container or building an image with
+the required fonts. The generator restarts editor services and interrupts open sessions; the
+wrapper also removes the set before generation, so requests for those files return 404 until
+they are regenerated. Resource readiness does not remove an already ready server from placement.
+
+This command applies only to plain Docker. Under Nomad, use allocation replacement only. Do not
+run the generator manually under Nomad: the wrapper installed by the platform's job template
+rejects manual calls. Invoking the generator by name through `PATH`, as in the plain Docker
+command below, or calling `/usr/bin/documentserver-generate-allfonts.sh` or
+`/usr/local/bin/documentserver-generate-allfonts.sh` directly bypasses that refusal. The overlay
+wrapper publishes `pending`, removes the resource set and runs the upstream generator, which
+restarts the services.
+
+On a drained plain Docker server, use the wrapper found through `PATH`:
+
+```bash
+docker exec documentserver documentserver-generate-allfonts.sh
+```
+
+`/usr/local/bin/documentserver-generate-allfonts.sh` first publishes `pending` with path `upstream`
+and reason `manual font generation`, then removes `intact`, removes the image set and invokes the
+upstream generator. It runs static-gzip and checks outputs before publishing `final`; failures
+leave the signal pending, except for plugin compression failures as described above.
+Startup and manual preparation share an exclusive lock covering
+`pending` through `final`. A second preparation fails immediately with an error, without waiting
+or changing the signal. Calling `/usr/bin/documentserver-generate-allfonts.sh` directly bypasses
+this cleanup, locking and readiness handling and leaves stale brotli copies that can be served
+instead of the newly generated files. The marker is not recreated by regeneration: later starts
+of this same container use `upstream` (or `error` if generation is disabled). A fresh container
+restores the image set and marker from the image; the selection table then applies again.
+
 ### Plugins
 
 By default, plugin loading is disabled in the image: the `Dockerfile` sets
@@ -976,7 +1142,8 @@ By default, plugin loading is disabled in the image: the `Dockerfile` sets
 script runs the plugin manager in the background, which downloads the latest plugin release from the
 list `sdkjs-plugins/plugin-list-default.json`. With `false`, nothing is downloaded at startup, and
 `sdkjs-plugins` contains only the base image files: `marketplace/`, `v1/`, `pluginBase.js`,
-`plugins.css`, `plugin-list-default.json` and the compressed `.gz` copies created at startup. The
+`plugins.css` and `plugin-list-default.json`. No `.gz` or `.br` copies are built in `sdkjs-plugins`;
+upstream static-gzip may create `.gz` there on the upstream path. The
 switch disables only the download on the node. The "Plugin Manager" in the editor (`marketplace/`)
 remains available and lets a user install a plugin from the network into their browser unless the
 integrator sets `customization.plugins=false`.
@@ -986,6 +1153,8 @@ orchestrator job's environment or in the compose `environment`: the container's 
 takes precedence over the image's `ENV`. The cost: at every start the manager downloads the latest
 plugin release from the network without a pinned version or checksum, so nodes started at different
 times get different plugins and a different static files version (section "Static files version").
+It also forces the `upstream` startup path and is outside the guarantee of one final static version
+from the first HTTP response (section "Startup resources").
 Whether plugins are shown in the editor is also decided by the integrator — with the editor config
 parameter `customization.plugins`.
 
@@ -995,7 +1164,7 @@ A check on the image and on a container started as in section "Running the built
 docker image inspect localhost/documentserver-overlay:<tag> --format '{{json .Config.Env}}'   # contains "PLUGINS_ENABLED=false"
 docker exec documentserver ls /var/www/onlyoffice/documentserver/sdkjs-plugins
 # marketplace  plugin-list-default.json  pluginBase.js  plugins.css  v1
-# Compressed .gz copies created at container start are also acceptable.
+# No .gz or .br copies on the default fast path; upstream generation may add .gz.
 docker logs documentserver 2>&1 | grep -c 'Plugins initialization finished'   # 0
 ```
 
@@ -1130,6 +1299,40 @@ Only when the checks pass does `build.sh` set the `overlay.release=<SOURCE_TAG>`
 It shows that the image was built in release mode and for which release exactly: an image without
 this label or with the label of another release is not considered a release.
 
+## Image tests
+
+From the overlay repository root, check the static response header policy on a built image:
+
+```bash
+IMAGE=localhost/documentserver-overlay:9.4.0.1-local
+docker run --rm -i --platform linux/amd64 --network none --cpus 2 --memory 4g \
+  --tmpfs /usr/share/fonts/truetype/custom --tmpfs /var/lib/onlyoffice \
+  --tmpfs /var/log/onlyoffice --tmpfs /var/www/onlyoffice/Data \
+  --entrypoint python3 "$IMAGE" - < tests/static_cache.py
+```
+
+The test from main starts only nginx, with the image's modules and five static locations.
+The `headers-more` directives retain immutable caching for 200, 206 and 304 responses and
+replace it with a single `no-store` header for other statuses. Aliases point to a fixture;
+the test covers GET, HEAD, conditional requests, real 416 range errors, POST and synthetic
+403, 404, 500, 502 and 503 responses, plus a missing `code.js` followed by its recovery.
+
+Run the same container command with `tests/startup_cache.py` as stdin to check the branch's
+startup resources separately. It starts the image's nginx configuration with its normal include
+chain and performs the manual wrapper's pending publication and image-set cleanup before font
+generation. For `AllFonts.js`, it checks 200 → 404 → 200 without `Accept-Encoding` and with
+`gzip` and `br`, including the compressed response bodies after restoration, a single immutable
+header on success and a single `no-store` on a missing font. It also checks the pending and final
+readiness signal through the image's route and the 503 `no-store` response when the signal is absent.
+Only `AllFonts.js` and its compressed copies are restored; discard the container after the test.
+Both image checks run in the CI build job after the snapshot checks and before publication.
+They do not start the Document Server or generate resources; use `tests/startup_image.py` for startup
+scenarios (`python3 tests/startup_image.py --help` lists the required images and report options).
+`tests/startup-patch.sh` checks the startup script transformations against upstream fixtures.
+`tests/startup-patch.sh` and `tests/test_startup_resources.py` run in the CI build job before
+image preparation. These fixture tests use no Docker or network. The image checks above still
+run explicitly; local `build.sh` and `tests/release.sh` do not run them.
+
 ## Equivalence check
 
 `compare.sh` compares the built static files (`sdkjs/deploy/sdkjs`, `web-apps/deploy/web-apps`) with
@@ -1160,9 +1363,11 @@ the set of files differs, and this is expected: `sdkjs/*/sdk-all.bin` exists onl
 x2t engine snapshots, made by the image build from the built SDK), `*.js.map` exists only in the build (the official
 packaging deletes them — `prepare.sh` does this), some of the `apps/*/mobile/css/*.css` files in the
 image are leftover artifacts of earlier builds that nothing references, plus the `api.js` ↔
-`api.js.tpl` pair. Files created at container start (`AllFonts.js`, font and theme previews) are
-absent from the reference extracted without a start. With the fork's static files, exactly the
-`web-apps` files modified by the fork's changes are added to this.
+`api.js.tpl` pair. `AllFonts.js`, served fonts, font and theme previews and `sdk-all.cache` are absent
+from the base reference extracted without a start; the overlay image now generates them at build
+time (section "Startup resources"). They are image build outputs, outside the JS source comparison.
+With the fork's static files, exactly the `web-apps` files modified by the fork's changes are added
+to this.
 
 ## Running the built image
 
@@ -1187,18 +1392,24 @@ without a built image `docker run` fails with an error rather than starting some
 with `JWT_ENABLED=false` the service would accept unsigned requests from anyone. `<data>` and
 `<logs>` are host directories for the service's data and logs.
 
-The first start takes several minutes: `AllFonts.js` and the font previews are generated and the
-static files are recompressed; until then `/healthcheck` does not return `true`. What is worth
-checking inside the container:
+With the default settings and matching font inputs, startup reuses the image's resources: it
+renders and gzips `api.js`, then opens nginx without regenerating fonts or recompressing the whole
+static tree. Custom fonts or the other conditions in section "Startup resources" select the
+upstream path, where nginx can answer before preparation finishes. Check `/healthcheck` for service
+health and `/startup-resources.json` for `state=final` and path `fast` or `upstream`; neither an
+open HTTP port nor `/healthcheck` alone establishes resource readiness. What is worth checking
+inside the container:
 
 ```bash
 D=/var/www/onlyoffice/documentserver
 docker exec documentserver ls -l $D/sdkjs/common/AllFonts.js                   # non-empty
 docker exec documentserver grep -c '_dc=9.4.0-129' $D/web-apps/apps/api/documents/api.js
 docker exec documentserver grep -c '{{HASH_POSTFIX}}' $D/web-apps/apps/api/documents/api.js   # 0
-docker exec documentserver ls -l $D/sdkjs/word/sdk-all-min.js.gz               # gz recreated
+docker exec documentserver ls -l $D/sdkjs/word/sdk-all-min.js.gz               # gz from the image on fast
 docker exec documentserver ls -l $D/sdkjs/word/sdk-all-min.js.br               # br from the image build
 docker exec documentserver ls -l $D/sdkjs/word/sdk-all.bin                     # made by the image build
+docker exec documentserver ls -l $D/sdkjs/word/sdk-all.cache                   # generated in the image on fast
+curl -s http://localhost:8080/startup-resources.json                          # require final, fast or upstream
 curl -s http://localhost:8080/web-apps/apps/api/documents/api.js | grep -c AscEmbedGlobalScroller
 ```
 
